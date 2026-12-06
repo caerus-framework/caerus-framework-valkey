@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -381,5 +382,99 @@ func TestConcurrentReadersDuringRepeatedReloads(t *testing.T) {
 
 	if err := h.v.Health(context.Background()); err != nil {
 		t.Fatalf("Health after the reload storm: %v", err)
+	}
+}
+
+// writeFlagConfig is writeValkeyConfig plus the settings a rejected reload must
+// not leave behind: skip-verify and degraded mode.
+func writeFlagConfig(t *testing.T, path string, port int) {
+	t.Helper()
+	body := fmt.Sprintf(`{"addresses":["localhost:%d"],"dial_timeout_sec":2,"tls_insecure_skip_verify":true,"degraded_mode":true,"health_when_degraded":"ready"}`, port)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
+// closedPort returns a local port nothing listens on.
+func closedPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func (h *reloadHarness) settings() (tlsInsecure, degraded bool, health string) {
+	h.v.mu.RLock()
+	defer h.v.mu.RUnlock()
+	return h.v.tlsInsecure, h.v.degradedMode, h.v.healthWhenDegraded
+}
+
+func gauge(t *testing.T, v *CFValkey, name string) float64 {
+	t.Helper()
+	for _, m := range v.Metrics() {
+		if m.Name == name {
+			return m.Value
+		}
+	}
+	t.Fatalf("metric %s missing", name)
+	return 0
+}
+
+// A reload that cannot reach its server is rejected, and a rejected reload must
+// change nothing. The old code applied tls_insecure_skip_verify, degraded_mode
+// and health_when_degraded before dialing and never rolled them back, so the
+// next reconnect would have been built from settings the operator never got.
+func TestRejectedReloadLeavesSettingsUntouched(t *testing.T) {
+	a := startFakeValkey(t, nil)
+	h := newReloadHarness(t, a, 3*time.Second)
+	before := h.v.Client()
+	ins0, deg0, health0 := h.settings()
+	if ins0 || deg0 {
+		t.Fatalf("test needs skip-verify and degraded mode off at start, got %v %v", ins0, deg0)
+	}
+
+	writeFlagConfig(t, h.path, closedPort(t))
+	if err := h.conf.Reload("valkey"); err != nil {
+		t.Fatalf("conf.Reload: %v", err)
+	}
+	// Whether the watcher or Reload delivered the change, this call runs after
+	// the new value is loaded and is serialized with any in-flight attempt.
+	h.v.OnConfigReload("valkey", nil)
+
+	if got := h.v.Client(); got != before {
+		t.Fatal("rejected reload replaced the client")
+	}
+	ins, deg, health := h.settings()
+	if ins != ins0 || deg != deg0 || health != health0 {
+		t.Fatalf("rejected reload leaked settings: skip-verify %v->%v degraded %v->%v health %q->%q",
+			ins0, ins, deg0, deg, health0, health)
+	}
+	if got := gauge(t, h.v, "valkey_tls_insecure_skip_verify"); got != 0 {
+		t.Fatalf("skip-verify gauge = %v after a rejected reload, want 0", got)
+	}
+}
+
+// The same settings are committed when the reload succeeds, together with the
+// client that was built from them.
+func TestAcceptedReloadCommitsSettings(t *testing.T) {
+	a := startFakeValkey(t, nil)
+	b := startFakeValkey(t, nil)
+	h := newReloadHarness(t, a, 3*time.Second)
+	before := h.v.Client()
+
+	writeFlagConfig(t, h.path, b.port())
+	go func() { _ = h.conf.Reload("valkey") }()
+	h.awaitNewClient(t, before, 10*time.Second)
+
+	ins, deg, health := h.settings()
+	if !ins || !deg || health != "ready" {
+		t.Fatalf("accepted reload did not commit settings: skip-verify %v degraded %v health %q", ins, deg, health)
+	}
+	if got := gauge(t, h.v, "valkey_tls_insecure_skip_verify"); got != 1 {
+		t.Fatalf("skip-verify gauge = %v after an accepted reload, want 1", got)
 	}
 }

@@ -516,14 +516,15 @@ func (c *CFValkey) Init(ctx context.Context, fw *cf.CaerusFramework) error {
 	}
 
 	if c.configSource != "" {
-		opts, prefix, degrade, healthDegraded, err := c.clientOptsFromSource()
+		plan, err := c.clientOptsFromSource()
 		if err != nil {
 			return err
 		}
-		c.opts = opts
-		c.keyPrefix = prefix
-		c.degradedMode = degrade
-		c.healthWhenDegraded = healthDegraded
+		c.opts = plan.opts
+		c.keyPrefix = plan.prefix
+		c.degradedMode = plan.degraded
+		c.healthWhenDegraded = plan.healthDegraded
+		c.setTLSSettingsLocked(plan.tls)
 	}
 
 	if err := c.applyTLS(&c.opts); err != nil {
@@ -611,41 +612,88 @@ func mergeTLSFilePaths(ca, cert, key string, cfg ValkeyConfig) (string, string, 
 // use mergeTLSFilePaths so a half overlay cannot glue a new cert onto an
 // old key. Returns an error on a half pair; the component paths are unchanged.
 func (c *CFValkey) applyTLSSettings(cfg ValkeyConfig) error {
-	ca, cert, key, err := mergeTLSFilePaths(c.tlsCAFile, c.tlsCertFile, c.tlsKeyFile, cfg)
+	merged, err := c.tlsSettingsLocked().merged(cfg)
 	if err != nil {
 		return err
 	}
-	c.tlsCAFile = ca
-	c.tlsCertFile = cert
-	c.tlsKeyFile = key
+	c.setTLSSettingsLocked(merged)
+	return nil
+}
+
+// tlsSettings is the TLS state of one client generation. A reload computes the
+// candidate as a value and commits it only once the new client is live, so a
+// rejected reload cannot leave its TLS settings behind for the next reconnect.
+type tlsSettings struct {
+	ca, cert, key string
+	wanted        bool
+	insecure      bool
+}
+
+// tlsSettingsLocked snapshots the committed TLS state. Callers hold c.mu.
+func (c *CFValkey) tlsSettingsLocked() tlsSettings {
+	return tlsSettings{ca: c.tlsCAFile, cert: c.tlsCertFile, key: c.tlsKeyFile, wanted: c.tlsWanted, insecure: c.tlsInsecure}
+}
+
+// setTLSSettingsLocked commits s. Callers hold c.mu for writing.
+func (c *CFValkey) setTLSSettingsLocked(s tlsSettings) {
+	c.tlsCAFile, c.tlsCertFile, c.tlsKeyFile = s.ca, s.cert, s.key
+	c.tlsWanted, c.tlsInsecure = s.wanted, s.insecure
+}
+
+// merged returns s with cfg overlaid. s is not changed; on error the caller
+// keeps s (file paths use mergeTLSFilePaths so a half pair is rejected).
+func (s tlsSettings) merged(cfg ValkeyConfig) (tlsSettings, error) {
+	ca, cert, key, err := mergeTLSFilePaths(s.ca, s.cert, s.key, cfg)
+	if err != nil {
+		return s, err
+	}
+	s.ca, s.cert, s.key = ca, cert, key
 	if cfg.TLS != nil {
-		c.tlsWanted = *cfg.TLS
+		s.wanted = *cfg.TLS
 	}
 	if cfg.TLSInsecureSkipVerify != nil {
-		c.tlsInsecure = *cfg.TLSInsecureSkipVerify
+		s.insecure = *cfg.TLSInsecureSkipVerify
 	}
-	return nil
+	return s, nil
 }
 
 // applyTLS attaches TLS to opts. PEM files build a custom pool / mTLS.
 // rediss:// / valkeys:// / tls:true enable TLS with system roots when no
 // files are set. tls_insecure_skip_verify is never implied by the scheme.
 func (c *CFValkey) applyTLS(opts *valkey.ClientOption) error {
-	tlsCfg, err := buildTLSConfig(c.tlsCAFile, c.tlsCertFile, c.tlsKeyFile)
+	return c.tlsSettingsLocked().apply(opts)
+}
+
+// apply attaches the TLS settings to opts. It reads PEM files, so it may run
+// without c.mu on a snapshot.
+func (s tlsSettings) apply(opts *valkey.ClientOption) error {
+	tlsCfg, err := buildTLSConfig(s.ca, s.cert, s.key)
 	if err != nil {
 		return err
 	}
-	if tlsCfg == nil && c.tlsWanted {
+	if tlsCfg == nil && s.wanted {
 		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	if tlsCfg == nil {
 		return nil
 	}
-	if c.tlsInsecure {
+	if s.insecure {
 		tlsCfg.InsecureSkipVerify = true
 	}
 	opts.TLSConfig = tlsCfg
 	return nil
+}
+
+// clientPlan is everything one client generation is built from. OnConfigReload
+// and the reconnect loop build the plan without touching component state and
+// installClient commits all of it together with the new client.
+type clientPlan struct {
+	opts           valkey.ClientOption
+	prefix         string
+	degraded       bool
+	healthDegraded string
+	tls            tlsSettings
+	scream         bool // log the loud skip-verify warning once installed
 }
 
 // screamTLSInsecureLocked logs at error when skip-verify is on. Callers must
@@ -673,12 +721,12 @@ func (c *CFValkey) OnConfigReload(source string, cfg any) {
 	c.reloadMu.Lock()
 	defer c.reloadMu.Unlock()
 
-	opts, prefix, ok := c.prepareReload(source)
+	plan, ok := c.prepareReload(source)
 	if !ok {
 		return
 	}
 
-	newClient, err := valkey.NewClient(opts)
+	newClient, err := valkey.NewClient(plan.opts)
 	if err != nil {
 		c.logger.Error("cf_valkey: config reload create client failed; keeping previous", "err", err)
 		return
@@ -693,7 +741,7 @@ func (c *CFValkey) OnConfigReload(source string, cfg any) {
 		return
 	}
 
-	old, installed := c.installClient(newClient, opts, prefix)
+	old, installed := c.installClient(newClient, plan)
 	if !installed {
 		newClient.Close() // shut down while we were dialing; nothing to swap into
 		return
@@ -702,61 +750,68 @@ func (c *CFValkey) OnConfigReload(source string, cfg any) {
 		old.Close()
 	}
 	c.logger.Info("cf_valkey: reconnected after config reload",
-		"addresses", opts.InitAddress,
-		"db", opts.SelectDB,
-		cf_logs.SecretSet("password", opts.Password),
+		"addresses", plan.opts.InitAddress,
+		"db", plan.opts.SelectDB,
+		cf_logs.SecretSet("password", plan.opts.Password),
 	)
 }
 
 // prepareReload does the reload's local work under mu: it reads the bound
-// source, records the new DegradedMode settings and TLS inputs, and returns the
-// client options and key prefix to dial with. Nothing here touches the network.
-// ok is false when the reload does not apply (wrong source, not initialized) or
-// was rejected; the reason has already been logged.
-func (c *CFValkey) prepareReload(source string) (opts valkey.ClientOption, prefix string, ok bool) {
+// source and returns the plan (client options, key prefix, DegradedMode and TLS
+// settings) to dial with. It changes no component state: the plan is committed
+// by installClient only once the new client answers a ping, so a rejected
+// reload leaves the previous settings, including TLS, untouched. Nothing here
+// touches the network. ok is false when the reload does not apply (wrong
+// source, not initialized) or was rejected; the reason has already been logged.
+func (c *CFValkey) prepareReload(source string) (plan clientPlan, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if source != c.configSource || !c.initDone.Load() || c.fw == nil {
-		return opts, "", false
+		return plan, false
 	}
-	opts, prefix, degrade, healthDegraded, err := c.clientOptsFromSource()
+	plan, err := c.clientOptsFromSource()
 	if err != nil {
 		c.logger.Error("cf_valkey: config reload rejected", "err", err)
-		return opts, "", false
+		return plan, false
 	}
-	c.degradedMode = degrade
-	c.healthWhenDegraded = healthDegraded
-	if err := c.applyTLS(&opts); err != nil {
+	if err := plan.tls.apply(&plan.opts); err != nil {
 		c.logger.Error("cf_valkey: config reload TLS rejected", "err", err)
-		return opts, "", false
+		return plan, false
 	}
-	c.screamTLSInsecureLocked()
-	if prefix != c.keyPrefix {
-		c.logger.Error("cf_valkey: key_prefix changed on reload — this is a key identity migration, not a live tunable; existing keys under the old prefix are not rewritten",
-			"from", c.keyPrefix,
-			"to", prefix,
-		)
-	}
-	return opts, prefix, true
+	plan.scream = true
+	return plan, true
 }
 
-// installClient swaps newClient in under mu (a pointer swap, nothing slow) and
-// returns the client it replaced. installed is false when the component was
-// shut down while the new client was being built; the caller must then close
-// newClient. The caller closes the returned old client outside mu.
-func (c *CFValkey) installClient(newClient valkey.Client, opts valkey.ClientOption, prefix string) (old valkey.Client, installed bool) {
+// installClient swaps newClient in under mu (a pointer swap, nothing slow),
+// commits the plan it was built from, and returns the client it replaced.
+// installed is false when the component was shut down while the new client was
+// being built; the caller must then close newClient. The caller closes the
+// returned old client outside mu.
+func (c *CFValkey) installClient(newClient valkey.Client, plan clientPlan) (old valkey.Client, installed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.initDone.Load() {
 		return nil, false
 	}
+	if plan.scream && plan.prefix != c.keyPrefix {
+		c.logger.Error("cf_valkey: key_prefix changed on reload — this is a key identity migration, not a live tunable; existing keys under the old prefix are not rewritten",
+			"from", c.keyPrefix,
+			"to", plan.prefix,
+		)
+	}
 	old = c.client
 	c.client = newClient
-	c.opts = opts
-	c.keyPrefix = prefix
+	c.opts = plan.opts
+	c.keyPrefix = plan.prefix
+	c.degradedMode = plan.degraded
+	c.healthWhenDegraded = plan.healthDegraded
+	c.setTLSSettingsLocked(plan.tls)
 	c.liveConnected.Store(true)
 	c.degradedUnreachable.Store(false)
 	c.reconnects.Add(1)
+	if plan.scream {
+		c.screamTLSInsecureLocked()
+	}
 	return old, true
 }
 
@@ -768,14 +823,16 @@ func (c *CFValkey) degradedPolicy() (degraded bool, healthWhenDegraded string) {
 	return c.degradedMode, c.healthWhenDegraded
 }
 
-func (c *CFValkey) clientOptsFromSource() (valkey.ClientOption, string, bool, string, error) {
+// clientOptsFromSource builds the plan for the bound source's current value. It
+// reads component state but never writes it. Callers hold c.mu.
+func (c *CFValkey) clientOptsFromSource() (clientPlan, error) {
 	conf, ok := cf.Get[*cf_configuration.Configuration](c.fw)
 	if !ok {
-		return valkey.ClientOption{}, "", false, "", errors.New("cf_valkey: configuration component not registered")
+		return clientPlan{}, errors.New("cf_valkey: configuration component not registered")
 	}
 	loaded, ok := cf_configuration.Get[ValkeyConfig](conf, c.configSource)
 	if !ok {
-		return valkey.ClientOption{}, "", false, "", fmt.Errorf("cf_valkey: configuration source %q not found", c.configSource)
+		return clientPlan{}, fmt.Errorf("cf_valkey: configuration source %q not found", c.configSource)
 	}
 	opts := c.baseOpts
 	applyLoadedConfig(&opts, loaded)
@@ -783,11 +840,12 @@ func (c *CFValkey) clientOptsFromSource() (valkey.ClientOption, string, bool, st
 	if loaded.KeyPrefix != "" {
 		prefix = loaded.KeyPrefix
 	}
-	if err := c.applyTLSSettings(loaded); err != nil {
-		return valkey.ClientOption{}, "", false, "", err
+	tlsNext, err := c.tlsSettingsLocked().merged(loaded)
+	if err != nil {
+		return clientPlan{}, err
 	}
 	degrade, healthDegraded := degradedModeFromConfig(loaded, c.degradedMode, c.healthWhenDegraded)
-	return opts, prefix, degrade, healthDegraded, nil
+	return clientPlan{opts: opts, prefix: prefix, degraded: degrade, healthDegraded: healthDegraded, tls: tlsNext}, nil
 }
 
 // RegisterConfigSources implements cf.ConfigSourceRegistrar. The framework
