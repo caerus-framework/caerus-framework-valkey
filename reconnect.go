@@ -66,8 +66,13 @@ func (c *CFValkey) reconnectOnce() bool {
 	c.mu.RLock()
 	initDone := c.initDone.Load()
 	client := c.client
-	opts := c.opts
-	prefix := c.keyPrefix
+	plan := clientPlan{
+		opts:           c.opts,
+		prefix:         c.keyPrefix,
+		degraded:       c.degradedMode,
+		healthDegraded: c.healthWhenDegraded,
+		tls:            c.tlsSettingsLocked(),
+	}
 	c.mu.RUnlock()
 	if !initDone {
 		return false
@@ -85,9 +90,9 @@ func (c *CFValkey) reconnectOnce() bool {
 		c.liveConnected.Store(false)
 		c.degradedUnreachable.Store(true)
 	}
-	c.mu.RLock()
-	err := c.applyTLS(&opts) // reads TLS settings; only local files, no network
-	c.mu.RUnlock()
+	// Rebuild from the committed settings: a reconnect never changes them.
+	opts := plan.opts
+	err := plan.tls.apply(&opts) // only local files, no network
 	if err != nil {
 		c.logger.Error("cf_valkey: reconnect TLS failed", "err", err)
 		return false
@@ -105,7 +110,8 @@ func (c *CFValkey) reconnectOnce() bool {
 		c.pingFailures.Add(1)
 		return false
 	}
-	old, installed := c.installClient(newClient, opts, prefix)
+	plan.opts = opts
+	old, installed := c.installClient(newClient, plan)
 	if !installed {
 		newClient.Close() // shut down while we were dialing
 		return false
