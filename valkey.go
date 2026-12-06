@@ -332,6 +332,13 @@ type CFValkey struct {
 
 	reconnectCancel context.CancelFunc
 	reconnectWG     sync.WaitGroup
+
+	// reloadMu serializes the code paths that replace the client (config reload
+	// and the degraded-mode reconnect loop). Both dial and ping the server, which
+	// is slow, so they must not run under mu: Client(), Health() and Metrics()
+	// take mu and would stall behind a slow dial. reloadMu is never taken by a
+	// reader; mu is held only for local work and the final pointer swap.
+	reloadMu sync.Mutex
 }
 
 // New creates a valkey component. The client is created and pinged at Init,
@@ -657,50 +664,40 @@ func (c *CFValkey) screamTLSInsecureLocked() {
 // bound configuration source. The fresh value is delivered as cfg but the
 // client is rebuilt from the source so the translation stays in one place. On
 // failure the previous client is kept.
+//
+// Locking: mu is held only for the local work (reading the source, settings,
+// TLS files) and for the final pointer swap. valkey.NewClient dials and the
+// ping waits on the server, so both run without mu; Client(), Health() and
+// Metrics() keep serving from the previous client in the meantime.
 func (c *CFValkey) OnConfigReload(source string, cfg any) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if source != c.configSource || !c.initDone.Load() || c.fw == nil {
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
+	opts, prefix, ok := c.prepareReload(source)
+	if !ok {
 		return
 	}
-	opts, prefix, degrade, healthDegraded, err := c.clientOptsFromSource()
-	if err != nil {
-		c.logger.Error("cf_valkey: config reload rejected", "err", err)
-		return
-	}
-	c.degradedMode = degrade
-	c.healthWhenDegraded = healthDegraded
-	if err := c.applyTLS(&opts); err != nil {
-		c.logger.Error("cf_valkey: config reload TLS rejected", "err", err)
-		return
-	}
-	c.screamTLSInsecureLocked()
-	if prefix != c.keyPrefix {
-		c.logger.Error("cf_valkey: key_prefix changed on reload — this is a key identity migration, not a live tunable; existing keys under the old prefix are not rewritten",
-			"from", c.keyPrefix,
-			"to", prefix,
-		)
-	}
+
 	newClient, err := valkey.NewClient(opts)
 	if err != nil {
 		c.logger.Error("cf_valkey: config reload create client failed; keeping previous", "err", err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.pingTimeout)
-	defer cancel()
-	if err := newClient.Do(ctx, newClient.B().Ping().Build()).Error(); err != nil {
+	err = newClient.Do(ctx, newClient.B().Ping().Build()).Error()
+	cancel()
+	if err != nil {
 		newClient.Close()
 		c.pingFailures.Add(1)
 		c.logger.Error("cf_valkey: config reload ping failed; keeping previous", "err", err)
 		return
 	}
-	old := c.client
-	c.client = newClient
-	c.opts = opts
-	c.keyPrefix = prefix
-	c.liveConnected.Store(true)
-	c.degradedUnreachable.Store(false)
-	c.reconnects.Add(1)
+
+	old, installed := c.installClient(newClient, opts, prefix)
+	if !installed {
+		newClient.Close() // shut down while we were dialing; nothing to swap into
+		return
+	}
 	if old != nil {
 		old.Close()
 	}
@@ -709,6 +706,66 @@ func (c *CFValkey) OnConfigReload(source string, cfg any) {
 		"db", opts.SelectDB,
 		cf_logs.SecretSet("password", opts.Password),
 	)
+}
+
+// prepareReload does the reload's local work under mu: it reads the bound
+// source, records the new DegradedMode settings and TLS inputs, and returns the
+// client options and key prefix to dial with. Nothing here touches the network.
+// ok is false when the reload does not apply (wrong source, not initialized) or
+// was rejected; the reason has already been logged.
+func (c *CFValkey) prepareReload(source string) (opts valkey.ClientOption, prefix string, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if source != c.configSource || !c.initDone.Load() || c.fw == nil {
+		return opts, "", false
+	}
+	opts, prefix, degrade, healthDegraded, err := c.clientOptsFromSource()
+	if err != nil {
+		c.logger.Error("cf_valkey: config reload rejected", "err", err)
+		return opts, "", false
+	}
+	c.degradedMode = degrade
+	c.healthWhenDegraded = healthDegraded
+	if err := c.applyTLS(&opts); err != nil {
+		c.logger.Error("cf_valkey: config reload TLS rejected", "err", err)
+		return opts, "", false
+	}
+	c.screamTLSInsecureLocked()
+	if prefix != c.keyPrefix {
+		c.logger.Error("cf_valkey: key_prefix changed on reload — this is a key identity migration, not a live tunable; existing keys under the old prefix are not rewritten",
+			"from", c.keyPrefix,
+			"to", prefix,
+		)
+	}
+	return opts, prefix, true
+}
+
+// installClient swaps newClient in under mu (a pointer swap, nothing slow) and
+// returns the client it replaced. installed is false when the component was
+// shut down while the new client was being built; the caller must then close
+// newClient. The caller closes the returned old client outside mu.
+func (c *CFValkey) installClient(newClient valkey.Client, opts valkey.ClientOption, prefix string) (old valkey.Client, installed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initDone.Load() {
+		return nil, false
+	}
+	old = c.client
+	c.client = newClient
+	c.opts = opts
+	c.keyPrefix = prefix
+	c.liveConnected.Store(true)
+	c.degradedUnreachable.Store(false)
+	c.reconnects.Add(1)
+	return old, true
+}
+
+// degradedPolicy returns the DegradedMode switch and health_when_degraded
+// policy, which a config reload can change while Health/Metrics read them.
+func (c *CFValkey) degradedPolicy() (degraded bool, healthWhenDegraded string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.degradedMode, c.healthWhenDegraded
 }
 
 func (c *CFValkey) clientOptsFromSource() (valkey.ClientOption, string, bool, string, error) {
@@ -781,7 +838,6 @@ func (c *CFValkey) Shutdown(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.logsSub != nil {
 		c.logsSub.Unsubscribe()
 		c.logsSub = nil
@@ -789,12 +845,14 @@ func (c *CFValkey) Shutdown(ctx context.Context) error {
 	c.initDone.Store(false)
 	c.liveConnected.Store(false)
 	c.degradedUnreachable.Store(false)
-	if c.client == nil {
-		return nil
-	}
 	client := c.client
 	c.client = nil
-	client.Close()
+	c.mu.Unlock()
+
+	// Close outside mu so Health()/Client() callers never queue behind it.
+	if client != nil {
+		client.Close()
+	}
 	return nil
 }
 
@@ -900,8 +958,10 @@ func (c *CFValkey) KeyPrefix() string {
 // not_ready → still unhealthy for /readyz).
 func (c *CFValkey) Health(ctx context.Context) error {
 	client := c.Client()
+	degraded, healthPolicy := c.degradedPolicy()
+	readyWhenDegraded := degraded && healthPolicy == "ready"
 	if client == nil {
-		if c.initDone.Load() && c.degradedMode && c.healthWhenDegraded == "ready" {
+		if c.initDone.Load() && readyWhenDegraded {
 			return nil
 		}
 		return errors.New("cf_valkey: client is not initialized")
@@ -910,7 +970,7 @@ func (c *CFValkey) Health(ctx context.Context) error {
 		c.pingFailures.Add(1)
 		c.liveConnected.Store(false)
 		c.degradedUnreachable.Store(true)
-		if c.degradedMode && c.healthWhenDegraded == "ready" {
+		if readyWhenDegraded {
 			return nil
 		}
 		return err
@@ -935,20 +995,27 @@ func (c *CFValkey) Metrics() []cf_observability.Metric {
 	if c.degradedUnreachable.Load() {
 		degraded = 1
 	}
+	// A reload rewrites these under mu; read them as one snapshot.
+	c.mu.RLock()
+	addresses := strings.Join(c.opts.InitAddress, ",")
+	db := c.opts.SelectDB
+	tlsInsecureOn := c.tlsInsecure
+	degradedMode, healthWhenDegraded := c.degradedMode, c.healthWhenDegraded
+	c.mu.RUnlock()
 	tlsInsecure := 0.0
-	if c.tlsInsecure {
+	if tlsInsecureOn {
 		tlsInsecure = 1
 	}
 	labels := map[string]string{
-		"addresses": strings.Join(c.opts.InitAddress, ","),
-		"db":        strconv.Itoa(c.opts.SelectDB),
+		"addresses": addresses,
+		"db":        strconv.Itoa(db),
 		"component": c.Name(),
 	}
 	infoLabels := copyLabels(labels)
 	infoLabels["live"] = strconv.FormatBool(c.liveConnected.Load())
 	degradedLabels := copyLabels(labels)
-	degradedLabels["degraded_mode"] = strconv.FormatBool(c.degradedMode)
-	degradedLabels["health_when_degraded"] = c.healthWhenDegraded
+	degradedLabels["degraded_mode"] = strconv.FormatBool(degradedMode)
+	degradedLabels["health_when_degraded"] = healthWhenDegraded
 	metrics := []cf_observability.Metric{
 		{
 			Name:   "valkey_info",

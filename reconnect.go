@@ -54,15 +54,27 @@ func reconnectJitter(d time.Duration) time.Duration {
 	return time.Duration(rand.Int64N(int64(d/4) + 1))
 }
 
+// reconnectOnce runs one iteration of the degraded-mode reconnect loop. It pings
+// the current client and, when that fails, builds a replacement. The ping and
+// the dial happen without holding mu (see reloadMu): this loop ticks every few
+// seconds even while the server is healthy, so holding mu here would stall
+// every Client() caller for up to pingTimeout on each tick.
 func (c *CFValkey) reconnectOnce() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.initDone.Load() {
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
+	c.mu.RLock()
+	initDone := c.initDone.Load()
+	client := c.client
+	opts := c.opts
+	prefix := c.keyPrefix
+	c.mu.RUnlock()
+	if !initDone {
 		return false
 	}
-	if c.client != nil {
+	if client != nil {
 		pingCtx, cancel := context.WithTimeout(context.Background(), c.pingTimeout)
-		err := c.client.Do(pingCtx, c.client.B().Ping().Build()).Error()
+		err := client.Do(pingCtx, client.B().Ping().Build()).Error()
 		cancel()
 		if err == nil {
 			c.liveConnected.Store(true)
@@ -73,8 +85,10 @@ func (c *CFValkey) reconnectOnce() bool {
 		c.liveConnected.Store(false)
 		c.degradedUnreachable.Store(true)
 	}
-	opts := c.opts
-	if err := c.applyTLS(&opts); err != nil {
+	c.mu.RLock()
+	err := c.applyTLS(&opts) // reads TLS settings; only local files, no network
+	c.mu.RUnlock()
+	if err != nil {
 		c.logger.Error("cf_valkey: reconnect TLS failed", "err", err)
 		return false
 	}
@@ -91,12 +105,11 @@ func (c *CFValkey) reconnectOnce() bool {
 		c.pingFailures.Add(1)
 		return false
 	}
-	old := c.client
-	c.client = newClient
-	c.opts = opts
-	c.liveConnected.Store(true)
-	c.degradedUnreachable.Store(false)
-	c.reconnects.Add(1)
+	old, installed := c.installClient(newClient, opts, prefix)
+	if !installed {
+		newClient.Close() // shut down while we were dialing
+		return false
+	}
 	if old != nil {
 		old.Close()
 	}
